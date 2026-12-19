@@ -31,6 +31,15 @@ def create_app(
     api = FastAPI(title="Alcovia Assistant Tool Service", version="1.0.0")
     api.state.store = store
 
+    @api.get("/")
+    @api.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "alcovia-tool-service",
+            "endpoints": ["GET /tools", "POST /tools/{tool_name}", "POST /reset"],
+        }
+
     @api.get("/tools")
     def list_tools() -> dict[str, Any]:
         return {"tools": TOOL_DEFINITIONS}

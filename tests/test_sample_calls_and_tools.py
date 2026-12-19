@@ -35,6 +35,14 @@ def test_every_sample_call_exact_match(client: TestClient) -> None:
 # GET /tools must expose all 8 tools with JSON Schemas (types, enums, required, formats)
 # and LLM-oriented descriptions explaining when to call, when not to, and error handling.
 def test_get_tools_metadata_and_schemas(client: TestClient) -> None:
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json()["ok"] is True
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == root.json()
+
     resp = client.get("/tools")
     assert resp.status_code == 200
     payload = resp.json()
