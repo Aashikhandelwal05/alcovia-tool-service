@@ -18,10 +18,7 @@ _AUTH_FAILED_MSG = (
 
 
 def authenticate_caller(store: DataStore, caller_id: str, role: str) -> str:
-    """Verify caller_id exists and belongs to the claimed role.
-
-    Returns normalized caller_id. Never trusts role alone.
-    """
+    """Verify caller_id exists and matches the claimed role."""
     if role not in VALID_ROLES:
         raise ToolError(
             "invalid_request",
@@ -75,11 +72,7 @@ def authorize(
     role: str,
     student_id: str | None,
 ) -> dict[str, Any]:
-    """Central check for student-scoped calls.
-
-    Returns the student record or raises ToolError (needs_clarification when
-    omitted with multiple students in scope; forbidden for missing/disallowed IDs).
-    """
+    """Central access check for student-scoped calls."""
     authorized_ids = get_authorized_student_ids(store, caller_id, role)
 
     if student_id is None:

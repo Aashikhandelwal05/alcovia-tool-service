@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import VALID_ERROR_CODES, call_tool, read_log_entries

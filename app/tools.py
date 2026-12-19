@@ -17,7 +17,7 @@ from app.auth import (
     is_faq_visible_to_role,
 )
 from app.errors import ToolError
-from app.store import DataStore, canonicalize_id, normalize_id
+from app.store import DataStore, canonicalize_id
 from app.validation import (
     MAX_ID_LEN,
     MAX_NAME_LEN,
@@ -167,13 +167,8 @@ def tool_list_sessions(
         student_sessions.sort(key=lambda s: (s["start_dt"], s["session_id"]))
 
         if status_filter == "upcoming":
-            # Only future scheduled sessions are upcoming; past-due 'scheduled'
-            # rows (e.g. stale status) and 'cancelled' future rows are excluded.
-            filtered = [
-                s
-                for s in student_sessions
-                if s["status"] == "scheduled" and s["start_dt"] > store.now_dt
-            ]
+            # Past-due 'scheduled' rows (stale status) and 'cancelled' rows are excluded.
+            filtered = [s for s in student_sessions if _is_upcoming_session(s, store.now_dt)]
         elif status_filter == "past":
             filtered = [s for s in student_sessions if s["start_dt"] <= store.now_dt]
         else:
@@ -311,6 +306,11 @@ def tool_search_faqs(
     }
 
 
+def _is_upcoming_session(session: dict[str, Any], now_dt: Any) -> bool:
+    """Return True if a session is scheduled strictly after now_dt."""
+    return session["status"] == "scheduled" and session["start_dt"] > now_dt
+
+
 def _is_in_winter_break(start_dt: Any, duration_min: int) -> bool:
     """Return True if [start_dt, end_dt) touches the Dec 30 - Jan 3 winter break (F016)."""
     end_last_sec = start_dt + timedelta(minutes=duration_min) - timedelta(seconds=1)
@@ -318,6 +318,86 @@ def _is_in_winter_break(start_dt: Any, duration_min: int) -> bool:
         if (d.month == 12 and d.day >= 30) or (d.month == 1 and d.day <= 3):
             return True
     return False
+
+
+def _validate_reschedule_policy(
+    store: DataStore, session: dict[str, Any], new_dt: Any
+) -> tuple[tuple[str, int, int], int]:
+    """Enforce session state, F017 notice/quota, F016 winter break, and overlap rules."""
+    if session["status"] != "scheduled":
+        raise ToolError(
+            "invalid_request",
+            f"Only upcoming scheduled sessions can be rescheduled; "
+            f"session {session['session_id']} has status '{session['status']}'.",
+        )
+    if session["start_dt"] <= store.now_dt:
+        raise ToolError(
+            "invalid_request",
+            f"Session {session['session_id']} is already in the past "
+            f"relative to {store.now_str} and cannot be rescheduled.",
+        )
+    if session["start_dt"] - store.now_dt < timedelta(hours=12):
+        raise ToolError(
+            "invalid_request",
+            f"Sessions require at least 12 hours' notice to reschedule "
+            f"(session {session['session_id']} starts at {session['start']}, "
+            f"less than 12 hours from {store.now_str}).",
+        )
+    if new_dt <= store.now_dt:
+        raise ToolError(
+            "invalid_request",
+            f"new_datetime must be in the future relative to {store.now_str}.",
+        )
+    if new_dt - store.now_dt < timedelta(hours=12):
+        raise ToolError(
+            "invalid_request",
+            f"new_datetime must be at least 12 hours after current time ({store.now_str}).",
+        )
+    if new_dt == session["start_dt"]:
+        raise ToolError(
+            "invalid_request",
+            f"Session {session['session_id']} is already scheduled at {session['start']}.",
+        )
+    if _is_in_winter_break(new_dt, session["duration_min"]):
+        raise ToolError(
+            "invalid_request",
+            "Sessions cannot be scheduled during the winter break "
+            "(30 December to 3 January).",
+        )
+
+    month_key = (session["student_id"], store.now_dt.year, store.now_dt.month)
+    used_this_month = store.reschedule_counts.get(month_key, 0)
+    if used_this_month >= 3:
+        raise ToolError(
+            "invalid_request",
+            f"Monthly reschedule limit reached: student {session['student_id']} "
+            f"has already rescheduled 3 sessions in "
+            f"{store.now_dt.strftime('%Y-%m')}.",
+        )
+
+    new_end = new_dt + timedelta(minutes=session["duration_min"])
+    for other in store.sessions.values():
+        if other["session_id"] == session["session_id"] or other["status"] != "scheduled":
+            continue
+        other_start = other["start_dt"]
+        other_end = other_start + timedelta(minutes=other["duration_min"])
+        if not (new_dt < other_end and other_start < new_end):
+            continue
+        if other["student_id"] == session["student_id"]:
+            raise ToolError(
+                "invalid_request",
+                f"Student {session['student_id']} already has session "
+                f"{other['session_id']} overlapping with {new_dt.isoformat()}.",
+            )
+        if other["mentor_id"] == session["mentor_id"]:
+            # Do not expose the other student's ID or session ID on mentor conflict.
+            raise ToolError(
+                "invalid_request",
+                f"Mentor {session['mentor_name']} has a scheduling conflict at "
+                f"{new_dt.isoformat()}.",
+            )
+
+    return month_key, used_this_month
 
 
 def tool_reschedule_session(
@@ -336,8 +416,7 @@ def tool_reschedule_session(
                     s
                     for s in store.sessions.values()
                     if s["student_id"] in authorized_ids
-                    and s["status"] == "scheduled"
-                    and s["start_dt"] > store.now_dt
+                    and _is_upcoming_session(s, store.now_dt)
                 ),
                 key=lambda s: (s["start_dt"], s["session_id"]),
             )
@@ -364,81 +443,7 @@ def tool_reschedule_session(
                 "Session is not accessible to this caller or does not exist.",
             )
 
-        if session["status"] != "scheduled":
-            raise ToolError(
-                "invalid_request",
-                f"Only upcoming scheduled sessions can be rescheduled; "
-                f"session {session['session_id']} has status '{session['status']}'.",
-            )
-        if session["start_dt"] <= store.now_dt:
-            raise ToolError(
-                "invalid_request",
-                f"Session {session['session_id']} is already in the past "
-                f"relative to {store.now_str} and cannot be rescheduled.",
-            )
-        if session["start_dt"] - store.now_dt < timedelta(hours=12):
-            raise ToolError(
-                "invalid_request",
-                f"Sessions require at least 12 hours' notice to reschedule "
-                f"(session {session['session_id']} starts at {session['start']}, "
-                f"less than 12 hours from {store.now_str}).",
-            )
-        if new_dt <= store.now_dt:
-            raise ToolError(
-                "invalid_request",
-                f"new_datetime must be in the future relative to {store.now_str}.",
-            )
-        if new_dt - store.now_dt < timedelta(hours=12):
-            raise ToolError(
-                "invalid_request",
-                f"new_datetime must be at least 12 hours after current time ({store.now_str}).",
-            )
-        if new_dt == session["start_dt"]:
-            raise ToolError(
-                "invalid_request",
-                f"Session {session['session_id']} is already scheduled at {session['start']}.",
-            )
-        if _is_in_winter_break(new_dt, session["duration_min"]):
-            raise ToolError(
-                "invalid_request",
-                "Sessions cannot be scheduled during the winter break "
-                "(30 December to 3 January).",
-            )
-
-        month_key = (session["student_id"], store.now_dt.year, store.now_dt.month)
-        used_this_month = store.reschedule_counts.get(month_key, 0)
-        if used_this_month >= 3:
-            raise ToolError(
-                "invalid_request",
-                f"Monthly reschedule limit reached: student {session['student_id']} "
-                f"has already rescheduled 3 sessions in "
-                f"{store.now_dt.strftime('%Y-%m')}.",
-            )
-
-        new_end = new_dt + timedelta(minutes=session["duration_min"])
-        for other in store.sessions.values():
-            if other["session_id"] == session["session_id"]:
-                continue
-            if other["status"] != "scheduled":
-                continue
-            other_start = other["start_dt"]
-            other_end = other_start + timedelta(minutes=other["duration_min"])
-            if not (new_dt < other_end and other_start < new_end):
-                continue
-            if other["student_id"] == session["student_id"]:
-                raise ToolError(
-                    "invalid_request",
-                    f"Student {session['student_id']} already has session "
-                    f"{other['session_id']} overlapping with {new_dt.isoformat()}.",
-                )
-            if other["mentor_id"] == session["mentor_id"]:
-                # Do not expose the other student's ID or session ID on mentor conflict.
-                raise ToolError(
-                    "invalid_request",
-                    f"Mentor {session['mentor_name']} has a scheduling conflict at "
-                    f"{new_dt.isoformat()}.",
-                )
-
+        month_key, used_this_month = _validate_reschedule_policy(store, session, new_dt)
         session["start_dt"] = new_dt
         session["start"] = new_dt.isoformat()
         store.reschedule_counts[month_key] = used_this_month + 1
