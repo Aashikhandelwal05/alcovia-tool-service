@@ -206,6 +206,7 @@ class DataStore:
             self.faqs: list[dict[str, Any]] = snap["faqs"]
             self.task_counter: int = 0
             self.feedback_counter: int = 0
+            self.reschedule_counts: dict[tuple[str, int, int], int] = {}
             self.escalate_cache: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
             self.feedback_cache: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 

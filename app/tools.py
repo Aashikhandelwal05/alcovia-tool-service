@@ -311,6 +311,15 @@ def tool_search_faqs(
     }
 
 
+def _is_in_winter_break(start_dt: Any, duration_min: int) -> bool:
+    """Return True if [start_dt, end_dt) touches the Dec 30 - Jan 3 winter break (F016)."""
+    end_last_sec = start_dt + timedelta(minutes=duration_min) - timedelta(seconds=1)
+    for d in (start_dt.date(), end_last_sec.date()):
+        if (d.month == 12 and d.day >= 30) or (d.month == 1 and d.day <= 3):
+            return True
+    return False
+
+
 def tool_reschedule_session(
     store: DataStore, caller_id: str, role: str, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -367,15 +376,43 @@ def tool_reschedule_session(
                 f"Session {session['session_id']} is already in the past "
                 f"relative to {store.now_str} and cannot be rescheduled.",
             )
+        if session["start_dt"] - store.now_dt < timedelta(hours=12):
+            raise ToolError(
+                "invalid_request",
+                f"Sessions require at least 12 hours' notice to reschedule "
+                f"(session {session['session_id']} starts at {session['start']}, "
+                f"less than 12 hours from {store.now_str}).",
+            )
         if new_dt <= store.now_dt:
             raise ToolError(
                 "invalid_request",
                 f"new_datetime must be in the future relative to {store.now_str}.",
             )
+        if new_dt - store.now_dt < timedelta(hours=12):
+            raise ToolError(
+                "invalid_request",
+                f"new_datetime must be at least 12 hours after current time ({store.now_str}).",
+            )
         if new_dt == session["start_dt"]:
             raise ToolError(
                 "invalid_request",
                 f"Session {session['session_id']} is already scheduled at {session['start']}.",
+            )
+        if _is_in_winter_break(new_dt, session["duration_min"]):
+            raise ToolError(
+                "invalid_request",
+                "Sessions cannot be scheduled during the winter break "
+                "(30 December to 3 January).",
+            )
+
+        month_key = (session["student_id"], store.now_dt.year, store.now_dt.month)
+        used_this_month = store.reschedule_counts.get(month_key, 0)
+        if used_this_month >= 3:
+            raise ToolError(
+                "invalid_request",
+                f"Monthly reschedule limit reached: student {session['student_id']} "
+                f"has already rescheduled 3 sessions in "
+                f"{store.now_dt.strftime('%Y-%m')}.",
             )
 
         new_end = new_dt + timedelta(minutes=session["duration_min"])
@@ -404,6 +441,7 @@ def tool_reschedule_session(
 
         session["start_dt"] = new_dt
         session["start"] = new_dt.isoformat()
+        store.reschedule_counts[month_key] = used_this_month + 1
 
         result = {
             "session": format_session_for_caller(
@@ -676,10 +714,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "WHEN TO CALL: Move an upcoming scheduled session to a new future date and time. Always call list_sessions first to verify "
             "the exact 'session_id' unless the user gave it unambiguously. "
-            "WHEN NOT TO CALL: Never call for past, completed, or cancelled sessions, or if the user hasn't confirmed a specific time. "
+            "WHEN NOT TO CALL: Never call for past, completed, or cancelled sessions, within 12 hours of session start, for dates during "
+            "the Dec 30–Jan 3 winter break, if the student has already rescheduled 3 sessions this month, or if no specific time is confirmed. "
             "ARGS: 'session_id' (required string ID like 'S005'); 'new_datetime' (required ISO 8601 datetime with time, e.g. "
-            "'2026-12-28T17:30:00+05:30'; naive datetimes are interpreted in Asia/Kolkata +05:30; must be in the future, differ from "
-            "the current start time, and not overlap another session for the student or mentor). "
+            "'2026-12-28T17:30:00+05:30'; naive datetimes default to Asia/Kolkata +05:30; must be >= 12 hours after now, differ from "
+            "current start time, fall outside Dec 30–Jan 3, and not overlap another session for the student or mentor). "
             + _ERROR_GUIDANCE
         ),
         "parameters": {
